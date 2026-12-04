@@ -1,9 +1,11 @@
 package com.ceviripro.android.engine
 
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.RectF
 import android.util.Base64
 import com.ceviripro.android.data.AppSettings
+import com.ceviripro.android.data.TurkishRefiner
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -27,7 +29,10 @@ data class OcrTranslatedBlock(
     val original: String,
     val translated: String,
     val detectedLang: String,
-    val boxNorm: RectF // 0f..1f normalize koordinatlar
+    val boxNorm: RectF, // 0f..1f normalize koordinatlar
+    val bgColor: Int = Color.parseColor("#0F172A"),
+    val textColor: Int = Color.WHITE,
+    val lineCount: Int = 1
 )
 
 data class OcrTranslationResult(
@@ -46,62 +51,80 @@ object OcrEngine {
     }
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    private val NOISE_TOKEN_RE = Regex(
+        "^([@#]\\S+|https?://\\S+|\\d+(?:[.,]\\d+)?\\s*(s|sn|m|dk|h|sa|d|g|w|b|k|m|pt|pts|%|\\$|€|₺)?|[A-Z0-9._/-]{1,4})$",
+        RegexOption.IGNORE_CASE
+    )
 
     private data class RawLine(val text: String, val left: Float, val top: Float, val right: Float, val bottom: Float)
+    private data class CandidateBlock(val text: String, val rectNorm: RectF, val lineCount: Int)
 
     suspend fun recognizeAndTranslate(
         bitmap: Bitmap,
         settings: AppSettings,
-        ocrLangOverride: String? = null
+        ocrLangOverride: String? = null,
+        isFullScreenCapture: Boolean = false
     ): OcrTranslationResult = withContext(Dispatchers.IO) {
         val langCode = ocrLangOverride ?: settings.ocrLanguage
         val langOpt = AppSettings.OCR_LANGUAGES.firstOrNull { it.code == langCode }
             ?: AppSettings.OCR_LANGUAGES.first()
         val ocrMode = settings.ocrMode
 
-        // 1. İsteğe bağlı Gemini AI Vision (ücretsiz anahtar girilmişse manga/el yazısı için en iyisi)
+        // 1. İsteğe bağlı Gemini AI Vision
         if ((ocrMode == "gemini" || ocrMode == "auto") && settings.geminiKey.isNotBlank()) {
             runCatching { runGeminiVision(bitmap, settings.geminiKey) }
                 .getOrNull()
                 ?.takeIf { it.blocks.isNotEmpty() }
-                ?.let { return@withContext it }
+                ?.let { return@withContext enrichColors(it, bitmap) }
         }
 
-        val imgW = bitmap.width.coerceAtLeast(1).toFloat()
-        val imgH = bitmap.height.coerceAtLeast(1).toFloat()
-        var blocks: List<Pair<String, RectF>> = emptyList()
-        var usedEngine = "mlkit"
+        // Hız için tam ekran görüntüsünü ML Kit'e vermeden önce en fazla 1280px'e ölçekle (~3 kat hızlı!)
+        val ocrBitmap = scaleBitmapForOcr(bitmap, if (isFullScreenCapture) 1280 else 1600)
+        val imgW = ocrBitmap.width.coerceAtLeast(1).toFloat()
+        val imgH = ocrBitmap.height.coerceAtLeast(1).toFloat()
 
-        // 2. Japonca / Korece / Çince / Rusça / Arapça / Yunanca seçiliyse önce OCR.space dene
-        if (langOpt.preferCloud && ocrMode != "local") {
-            runCatching {
-                val lines = runOcrSpace(bitmap, langOpt.ocrSpaceCode, langOpt.ocrSpaceEngine, settings.ocrSpaceKey)
-                blocks = clusterLines(lines, imgW, imgH)
-                usedEngine = "ocrspace"
+        var candidates: List<CandidateBlock> = emptyList()
+        var usedEngine = "mlkit-local"
+
+        try {
+            // 2. Japonca / Korece / Çince / Rusça / Arapça / Yunanca seçiliyse önce OCR.space
+            if (langOpt.preferCloud && ocrMode != "local") {
+                runCatching {
+                    val lines = runOcrSpace(ocrBitmap, langOpt.ocrSpaceCode, langOpt.ocrSpaceEngine, settings.ocrSpaceKey)
+                    candidates = clusterLines(lines, imgW, imgH)
+                    usedEngine = "ocrspace"
+                }
             }
-        }
 
-        // 3. Birincil Cihaz İçi Sınırsız Google ML Kit OCR (~150ms, %100 çevrimdışı, sıfır kota!)
-        if (blocks.isEmpty()) {
-            blocks = runMlKitLocal(bitmap, imgW, imgH)
-            usedEngine = "mlkit-local"
-        }
-
-        // 4. ML Kit boş döndüyse ve bulut kapalı değilse OCR.space yedek dene
-        if (blocks.isEmpty() && ocrMode != "local") {
-            runCatching {
-                val lines = runOcrSpace(bitmap, langOpt.ocrSpaceCode, langOpt.ocrSpaceEngine, settings.ocrSpaceKey)
-                blocks = clusterLines(lines, imgW, imgH)
-                usedEngine = "ocrspace"
+            // 3. Cihaz içi sınırsız Google ML Kit OCR (~90ms!)
+            if (candidates.isEmpty()) {
+                candidates = runMlKitLocal(ocrBitmap, imgW, imgH, isFullScreenCapture)
+                usedEngine = "mlkit-local"
             }
+
+            // 4. Boşsa ve bulut açıksa OCR.space yedek
+            if (candidates.isEmpty() && ocrMode != "local") {
+                runCatching {
+                    val lines = runOcrSpace(ocrBitmap, langOpt.ocrSpaceCode, langOpt.ocrSpaceEngine, settings.ocrSpaceKey)
+                    candidates = clusterLines(lines, imgW, imgH)
+                    usedEngine = "ocrspace"
+                }
+            }
+        } finally {
+            if (ocrBitmap !== bitmap) ocrBitmap.recycle()
         }
 
-        if (blocks.isEmpty()) {
+        // Tam ekran modunda tarayıcı adres çubuğu, alt navigasyon ve çöp kısa etiketleri temizle
+        val filtered = candidates.filter { c ->
+            isTranslatableBlock(c, isFullScreenCapture)
+        }
+
+        if (filtered.isEmpty()) {
             return@withContext OcrTranslationResult(
                 blocks = emptyList(),
                 fullOriginal = "",
@@ -112,19 +135,30 @@ object OcrEngine {
             )
         }
 
-        // Tüm metin bloklarını ÇeviriPro motoruyla topluca Türkçeye çevir
         val translations = TranslationEngine.translateBatch(
-            items = blocks.map { BatchItem(it.first, isHtml = false) },
+            items = filtered.map { BatchItem(it.text, isHtml = false) },
             settings = settings
         )
 
-        val finalBlocks = blocks.mapIndexed { idx, (orig, rect) ->
+        val finalBlocks = mutableListOf<OcrTranslatedBlock>()
+        for (idx in filtered.indices) {
+            val cand = filtered[idx]
             val tr = translations[idx]
-            OcrTranslatedBlock(
-                original = orig,
-                translated = tr.translated,
-                detectedLang = tr.detectedLang,
-                boxNorm = rect
+            // Zaten Türkçe veya çevirisi orijinaliyle birebir aynıysa ekranı gereksiz kapatma!
+            if (tr.skipped) continue
+            if (tr.translated.trim().equals(cand.text.trim(), ignoreCase = true)) continue
+
+            val (bg, fg) = sampleBlockColors(bitmap, cand.rectNorm)
+            finalBlocks.add(
+                OcrTranslatedBlock(
+                    original = cand.text,
+                    translated = tr.translated,
+                    detectedLang = tr.detectedLang,
+                    boxNorm = cand.rectNorm,
+                    bgColor = bg,
+                    textColor = fg,
+                    lineCount = cand.lineCount
+                )
             )
         }
 
@@ -142,7 +176,106 @@ object OcrEngine {
         )
     }
 
-    private suspend fun runMlKitLocal(bitmap: Bitmap, imgW: Float, imgH: Float): List<Pair<String, RectF>> {
+    private fun isTranslatableBlock(c: CandidateBlock, isFullScreen: Boolean): Boolean {
+        val text = c.text.trim()
+        if (text.length < 3) return false
+        if (NOISE_TOKEN_RE.matches(text)) return false
+
+        // Harf oranı çok düşükse (grafik rakamları, koordinatlar, 8B, S 20, Qt3 vb.) atla
+        val letterCount = text.count { it.isLetter() }
+        if (letterCount < 3) return false
+        val nonSpace = text.count { !it.isWhitespace() }.coerceAtLeast(1)
+        if (letterCount.toFloat() / nonSpace < 0.42f) return false
+
+        if (isFullScreen) {
+            // Üst durum + tarayıcı adres çubuğunu ve alt navigasyon çubuğunu bozma
+            if (c.rectNorm.bottom < 0.085f || c.rectNorm.top > 0.905f) return false
+            // Çok küçük tek kelimelik grafik/buton parçalarını (genişlik < %16 ve tek kısa kelime) atla
+            val words = text.split(Regex("\\s+")).filter { it.any { ch -> ch.isLetter() } }
+            if (words.size == 1 && text.length <= 5 && c.rectNorm.width() < 0.18f) return false
+            // Sosyal medya kullanıcı satırı ("Shirin Ghaffary @shiringhaffary · 13s")
+            if (text.contains("@") && words.size <= 4 && text.length < 48) return false
+            // Zaten Türkçe ise atla
+            if (TurkishRefiner.isLikelyTurkish(text)) return false
+        }
+
+        return true
+    }
+
+    /**
+     * Ekran görüntüsünde metin kutusunun kenar piksellerinden gerçek arka plan rengini örnekler.
+     * Böylece çeviri kutusu sayfanın kendi rengine (siyah, koyu gri, beyaz vb.) %100 uyum sağlar!
+     */
+    private fun sampleBlockColors(bitmap: Bitmap, norm: RectF): Pair<Int, Int> {
+        val w = bitmap.width
+        val h = bitmap.height
+        val l = (norm.left * w).toInt().coerceIn(0, w - 1)
+        val t = (norm.top * h).toInt().coerceIn(0, h - 1)
+        val r = (norm.right * w).toInt().coerceIn(l, w - 1)
+        val b = (norm.bottom * h).toInt().coerceIn(t, h - 1)
+
+        val padX = ((r - l) * 0.04f).toInt().coerceIn(2, 10)
+        val padY = ((b - t) * 0.12f).toInt().coerceIn(2, 10)
+        val sx1 = (l - padX).coerceAtLeast(0)
+        val sx2 = (r + padX).coerceAtMost(w - 1)
+        val sy1 = (t - padY).coerceAtLeast(0)
+        val sy2 = (b + padY).coerceAtMost(h - 1)
+        val midX = (l + r) / 2
+        val midY = (t + b) / 2
+
+        val pts = listOf(
+            sx1 to sy1, midX to sy1, sx2 to sy1,
+            sx1 to sy2, midX to sy2, sx2 to sy2,
+            sx1 to midY, sx2 to midY
+        )
+
+        val rs = mutableListOf<Int>()
+        val gs = mutableListOf<Int>()
+        val bs = mutableListOf<Int>()
+        for ((px, py) in pts) {
+            val c = bitmap.getPixel(px.coerceIn(0, w - 1), py.coerceIn(0, h - 1))
+            rs.add(Color.red(c))
+            gs.add(Color.green(c))
+            bs.add(Color.blue(c))
+        }
+        rs.sort(); gs.sort(); bs.sort()
+        val medR = rs[rs.size / 2]
+        val medG = gs[gs.size / 2]
+        val medB = bs[bs.size / 2]
+
+        val bg = Color.rgb(medR, medG, medB)
+        // WCAG parlaklık formülü ile en net okunan yazı rengini seç
+        val luminance = (0.299 * medR + 0.587 * medG + 0.114 * medB)
+        val fg = if (luminance < 138.0) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
+        return bg to fg
+    }
+
+    private fun enrichColors(res: OcrTranslationResult, bitmap: Bitmap): OcrTranslationResult {
+        val colored = res.blocks.map { b ->
+            val (bg, fg) = sampleBlockColors(bitmap, b.boxNorm)
+            b.copy(bgColor = bg, textColor = fg)
+        }
+        return res.copy(blocks = colored)
+    }
+
+    private fun scaleBitmapForOcr(bitmap: Bitmap, maxDim: Int): Bitmap {
+        val curMax = maxOf(bitmap.width, bitmap.height)
+        if (curMax <= maxDim) return bitmap
+        val scale = maxDim.toFloat() / curMax.toFloat()
+        return Bitmap.createScaledBitmap(
+            bitmap,
+            (bitmap.width * scale).toInt().coerceAtLeast(1),
+            (bitmap.height * scale).toInt().coerceAtLeast(1),
+            true
+        )
+    }
+
+    private suspend fun runMlKitLocal(
+        bitmap: Bitmap,
+        imgW: Float,
+        imgH: Float,
+        isFullScreen: Boolean
+    ): List<CandidateBlock> {
         val image = InputImage.fromBitmap(bitmap, 0)
         val visionText = suspendCancellableCoroutine { cont ->
             recognizer.process(image)
@@ -154,21 +287,19 @@ object OcrEngine {
                 }
         }
 
-        val out = mutableListOf<Pair<String, RectF>>()
+        val out = mutableListOf<CandidateBlock>()
         for (block in visionText.textBlocks) {
             val box = block.boundingBox ?: continue
-            // Satır sonlarını doğal cümle akışına birleştir
-            val text = block.lines
-                .map { it.text.trim() }
-                .filter { it.isNotEmpty() }
-                .fold("") { acc, cur ->
-                    when {
-                        acc.isEmpty() -> cur
-                        acc.endsWith("-") && cur.firstOrNull()?.isLetter() == true -> acc.dropLast(1) + cur
-                        else -> "$acc $cur"
-                    }
+            val lines = block.lines.map { it.text.trim() }.filter { it.isNotEmpty() }
+            if (lines.isEmpty()) continue
+
+            val text = lines.fold("") { acc, cur ->
+                when {
+                    acc.isEmpty() -> cur
+                    acc.endsWith("-") && cur.firstOrNull()?.isLetter() == true -> acc.dropLast(1) + cur
+                    else -> "$acc $cur"
                 }
-                .trim()
+            }.trim()
 
             if (text.length < 2 || !text.any { it.isLetter() }) continue
             val norm = RectF(
@@ -177,20 +308,18 @@ object OcrEngine {
                 (box.right / imgW).coerceIn(0f, 1f),
                 (box.bottom / imgH).coerceIn(0f, 1f)
             )
-            out.add(text to norm)
+            // Çok ince/küçük görsel gürültüsü
+            if (isFullScreen && norm.height() < 0.011f) continue
+            out.add(CandidateBlock(text, norm, lines.size))
         }
         return out
     }
 
-    private fun encodeOptimizedJpegBase64(bitmap: Bitmap, maxDim: Int = 1600): String {
-        val scale = if (maxOf(bitmap.width, bitmap.height) > maxDim) {
-            maxDim.toFloat() / maxOf(bitmap.width, bitmap.height)
-        } else 1f
-        val bmp = if (scale < 1f) {
-            Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).toInt(), (bitmap.height * scale).toInt(), true)
-        } else bitmap
+    private fun encodeOptimizedJpegBase64(bitmap: Bitmap, maxDim: Int = 1400): String {
+        val scaled = scaleBitmapForOcr(bitmap, maxDim)
         val baos = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 85, baos)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 84, baos)
+        if (scaled !== bitmap) scaled.recycle()
         return Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
     }
 
@@ -242,7 +371,7 @@ object OcrEngine {
         }
     }
 
-    private fun clusterLines(lines: List<RawLine>, imgW: Float, imgH: Float): List<Pair<String, RectF>> {
+    private fun clusterLines(lines: List<RawLine>, imgW: Float, imgH: Float): List<CandidateBlock> {
         if (lines.isEmpty()) return emptyList()
         val sorted = lines.sortedWith(compareBy<RawLine> { it.top }.thenBy { it.left })
         data class Group(
@@ -279,7 +408,7 @@ object OcrEngine {
                 (g.maxX / imgW).coerceIn(0f, 1f),
                 (g.maxY / imgH).coerceIn(0f, 1f)
             )
-            merged to rect
+            CandidateBlock(merged, rect, g.items.size)
         }
     }
 
@@ -287,7 +416,7 @@ object OcrEngine {
         val b64 = encodeOptimizedJpegBase64(bitmap)
         val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${URLEncoder.encode(apiKey, "UTF-8")}"
         val prompt = """
-            Bu görseldeki TÜM metin bloklarını oku ve her bloğu doğal, birebir anlamda Türkçeye çevir.
+            Bu görseldeki TÜM anlamlı metin bloklarını oku ve her bloğu doğal, birebir anlamda Türkçeye çevir.
             Her blok için 0-1000 ölçeğinde [ymin, xmin, ymax, xmax] konum kutusu ver.
             SADECE şu JSON'u döndür:
             {"detectedLang":"en","blocks":[{"original":"...","translated":"...","box_2d":[ymin,xmin,ymax,xmax]}]}

@@ -14,13 +14,13 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="42dp"
+        android:layout_marginTop="44dp"
         android:background="@drawable/bg_pill"
         android:elevation="12dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingHorizontal="12dp"
-        android:paddingVertical="8dp">
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="7dp">
 
         <TextView
             android:id="@+id/tv_overlay_status"
@@ -28,41 +28,52 @@
             android:layout_height="wrap_content"
             android:text="Türkçe"
             android:textColor="#7DD3FC"
-            android:textSize="12.5sp"
+            android:textSize="12sp"
             android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btn_overlay_region"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:paddingHorizontal="7dp"
+            android:paddingVertical="4dp"
+            android:text="✂️ Alan"
+            android:textColor="#E2E8F0"
+            android:textSize="12sp" />
 
         <TextView
             android:id="@+id/btn_overlay_hold_orig"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginStart="10dp"
-            android:paddingHorizontal="8dp"
+            android:layout_marginStart="2dp"
+            android:paddingHorizontal="7dp"
             android:paddingVertical="4dp"
             android:text="👁 Orijinal"
             android:textColor="#F8FAFC"
-            android:textSize="12.5sp" />
+            android:textSize="12sp" />
 
         <TextView
             android:id="@+id/btn_overlay_copy"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:paddingHorizontal="8dp"
+            android:layout_marginStart="2dp"
+            android:paddingHorizontal="7dp"
             android:paddingVertical="4dp"
-            android:text="📋 Kopyala"
+            android:text="📋"
             android:textColor="#86EFAC"
-            android:textSize="12.5sp" />
+            android:textSize="13sp" />
 
         <TextView
             android:id="@+id/btn_overlay_close"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:paddingHorizontal="8dp"
+            android:layout_marginStart="4dp"
+            android:paddingHorizontal="7dp"
             android:paddingVertical="4dp"
-            android:text="✕ Kapat"
+            android:text="✕"
             android:textColor="#FCA5A5"
-            android:textSize="12.5sp"
+            android:textSize="14sp"
             android:textStyle="bold" />
     </LinearLayout>
 
@@ -75,23 +86,23 @@
         android:elevation="12dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingHorizontal="18dp"
-        android:paddingVertical="12dp"
+        android:paddingHorizontal="16dp"
+        android:paddingVertical="10dp"
         android:visibility="gone">
 
         <ProgressBar
-            android:layout_width="22dp"
-            android:layout_height="22dp"
+            android:layout_width="20dp"
+            android:layout_height="20dp"
             android:indeterminate="true" />
 
         <TextView
             android:id="@+id/tv_loading_msg"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginStart="12dp"
-            android:text="Ekran okunuyor ve Türkçeye çevriliyor..."
+            android:layout_marginStart="10dp"
+            android:text="Çevriliyor..."
             android:textColor="#F8FAFC"
-            android:textSize="13.5sp"
+            android:textSize="13sp"
             android:textStyle="bold" />
     </LinearLayout>
 </FrameLayout>

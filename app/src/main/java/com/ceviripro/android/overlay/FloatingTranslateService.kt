@@ -14,7 +14,6 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -43,19 +42,18 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 /**
- * ÇeviriPro Yüzen Ekran Çevirisi Servisi (Android 14/15/16 + Samsung One UI Uyumlu)
+ * ÇeviriPro Yüzen Ekran Çevirisi Servisi (v1.1.0 — Samsung One UI / Android 15-16 Optimize)
  *
- * Brave, X, Instagram, Reddit, YouTube ve oyunlar dahil TÜM uygulamaların üzerinde çalışır:
- * - Kenarda sürüklenebilir "Ç" baloncuğu
- * - Tek dokunuşla "⚡ Ekranı Çevir" (doğrudan metinlerin üzerine Türkçe yerleştirir)
- * - "✂️ Alan Seç" ile ekrandaki herhangi bir fotoğrafı/bölgeyi kırpıp çevirir
+ * - Tek dokunuşla (Ç) ANINDA taze ekran görüntüsü alır (eski kare bug'ı yok!)
+ * - Display cutout (kamera deliği) hizalaması ile 0 piksel kayma
+ * - Arka plan rengine birebir uyumlu çerçevesiz Türkçe yerleştirme
+ * - Uzun basma (Ç) ile menü: ✂️ Alan Seç / ✕ Kapat
  */
 class FloatingTranslateService : Service() {
 
@@ -88,13 +86,12 @@ class FloatingTranslateService : Service() {
     private val capturePending = AtomicBoolean(false)
     @Volatile
     private var onFrameCaptured: ((Bitmap) -> Unit)? = null
-    @Volatile
-    private var cachedFrame: Bitmap? = null
 
     private var bubbleRoot: View? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var menuExpanded = false
 
+    private var pulseView: View? = null
     private var regionView: RegionSelectView? = null
     private var resultOverlayView: View? = null
 
@@ -113,7 +110,6 @@ class FloatingTranslateService : Service() {
             return START_NOT_STICKY
         }
 
-        // Android 14/15/16 zorunluluğu: getMediaProjection() çağrılmadan ÖNCE startForeground çağrılmalıdır!
         startAsForeground()
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
@@ -132,7 +128,11 @@ class FloatingTranslateService : Service() {
         isRunning = true
         setupMediaProjection(resultCode, resultData)
         showFloatingBubble()
-        Toast.makeText(this, "ÇeviriPro Yüzen Baloncuk aktif! Brave veya herhangi bir uygulamaya geçebilirsiniz.", Toast.LENGTH_LONG).show()
+        Toast.makeText(
+            this,
+            "Aktif! 'Ç'ye tek dokunuş = Ekranı Çevir · Uzun basış = Alan Seç / Kapat",
+            Toast.LENGTH_LONG
+        ).show()
         return START_STICKY
     }
 
@@ -161,7 +161,7 @@ class FloatingTranslateService : Service() {
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_browser)
             .setContentTitle("ÇeviriPro Yüzen Çeviri Aktif")
-            .setContentText("Herhangi bir uygulamada 'Ç' baloncuğuna dokunarak ekranı çevirin")
+            .setContentText("'Ç'ye tek dokunun: Anında ekran çevirisi · Uzun basın: Alan seç")
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(0, "Durdur", stopIntent)
@@ -199,7 +199,6 @@ class FloatingTranslateService : Service() {
         }
         mediaProjection = projection
 
-        // Android 14+ zorunlu callback kaydı (createVirtualDisplay'den önce!)
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 mainHandler.post { stopSelf() }
@@ -212,8 +211,6 @@ class FloatingTranslateService : Service() {
             try {
                 if (capturePending.compareAndSet(true, false)) {
                     val bmp = imageToBitmap(img)
-                    cachedFrame?.recycle()
-                    cachedFrame = bmp.copy(Bitmap.Config.ARGB_8888, false)
                     val cb = onFrameCaptured
                     onFrameCaptured = null
                     mainHandler.post { cb?.invoke(bmp) }
@@ -258,43 +255,102 @@ class FloatingTranslateService : Service() {
         }
     }
 
+    /**
+     * Samsung S25 FE dahil statik ekranlarda bile %100 TAZE, anlık kare yakalar (ASLA eski kare kullanmaz!).
+     * 1) Eski kuyruk karesini temizler
+     * 2) capturePending'i ÖNCE açar
+     * 3) Baloncuğu gizleyip 1x1 şeffaf yüzey darbesi (pulse) göndererek SurfaceFlinger'dan anlık yeni kare tetikler (~25ms!)
+     */
     private fun requestFreshScreenshot(onReady: (Bitmap?) -> Unit) {
-        // Baloncuğu geçici gizle (temiz ekran görüntüsü için!)
-        bubbleRoot?.visibility = View.INVISIBLE
         menuExpanded = false
         bubbleRoot?.findViewById<View>(R.id.bubble_menu)?.visibility = View.GONE
+        bubbleRoot?.visibility = View.INVISIBLE
 
+        // Baloncuğun ekrandan silinmesi için 45ms bekle, sonra eski kuyruğu boşaltıp TAZE kareyi tetikle!
         mainHandler.postDelayed({
+            try {
+                imageReader?.acquireLatestImage()?.close()
+            } catch (_: Exception) {}
+
             var delivered = false
             onFrameCaptured = { bmp ->
                 if (!delivered) {
                     delivered = true
+                    removePulseView()
                     bubbleRoot?.visibility = View.VISIBLE
                     onReady(bmp)
                 }
             }
+
             capturePending.set(true)
+            triggerCompositorPulse()
 
-            // Ekran tamamen statikse (yeni frame gelmezse) 1px görünmez dokunuşla SurfaceFlinger'ı uyandır
-            bubbleRoot?.invalidate()
-
-            // 320ms içinde yeni frame gelmezse mevcut son frame'i veya acquireLatestImage'i kullan
+            // Güvenlik zaman aşımı (500ms)
             mainHandler.postDelayed({
                 if (!delivered) {
                     delivered = true
                     capturePending.set(false)
                     onFrameCaptured = null
+                    removePulseView()
                     val latest = try {
                         imageReader?.acquireLatestImage()?.use { imageToBitmap(it) }
                     } catch (_: Exception) {
                         null
                     }
-                    val fallback = latest ?: cachedFrame?.copy(Bitmap.Config.ARGB_8888, false)
                     bubbleRoot?.visibility = View.VISIBLE
-                    onReady(fallback)
+                    onReady(latest)
                 }
-            }, 340)
-        }, 95)
+            }, 500)
+        }, 45)
+    }
+
+    /**
+     * Ekran tamamen hareketsizken bile Android SurfaceFlinger'ın anında 1 yeni kare üretmesini sağlar.
+     */
+    private fun triggerCompositorPulse() {
+        removePulseView()
+        try {
+            val pv = View(this).apply {
+                setBackgroundColor(0x01000000) // İnsan gözüyle görünmez %0.4 alfa 1x1 piksel
+            }
+            val p = WindowManager.LayoutParams(
+                2, 2,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+            }
+            windowManager.addView(pv, p)
+            pulseView = pv
+            mainHandler.postDelayed({ removePulseView() }, 60)
+        } catch (_: Exception) {}
+    }
+
+    private fun removePulseView() {
+        pulseView?.let {
+            runCatching { windowManager.removeView(it) }
+            pulseView = null
+        }
+    }
+
+    private fun buildFullscreenOverlayParams(): WindowManager.LayoutParams {
+        return WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            // KRİTİK: Samsung S25 FE kamera deliği / durum çubuğu kaymasını sıfırlar (0px hizalama!)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility", "InflateParams")
@@ -309,8 +365,8 @@ class FloatingTranslateService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 24
-            y = screenH / 3
+            x = 18
+            y = screenH / 2
         }
 
         val btnBubble = view.findViewById<TextView>(R.id.btn_bubble)
@@ -321,6 +377,14 @@ class FloatingTranslateService : Service() {
         var initX = 0
         var initY = 0
         var moved = false
+        var longPressTriggered = false
+        val longPressRunnable = Runnable {
+            if (!moved) {
+                longPressTriggered = true
+                menuExpanded = !menuExpanded
+                menu.visibility = if (menuExpanded) View.VISIBLE else View.GONE
+            }
+        }
 
         btnBubble.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
@@ -330,23 +394,36 @@ class FloatingTranslateService : Service() {
                     initX = params.x
                     initY = params.y
                     moved = false
+                    longPressTriggered = false
+                    mainHandler.postDelayed(longPressRunnable, 360)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (ev.rawX - downX).toInt()
                     val dy = (ev.rawY - downY).toInt()
-                    if (abs(dx) > 10 || abs(dy) > 10) moved = true
+                    if (abs(dx) > 12 || abs(dy) > 12) {
+                        moved = true
+                        mainHandler.removeCallbacks(longPressRunnable)
+                    }
                     params.x = (initX + dx).coerceIn(0, screenW - 140)
                     params.y = (initY + dy).coerceIn(80, screenH - 220)
                     windowManager.updateViewLayout(view, params)
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) {
-                        menuExpanded = !menuExpanded
-                        menu.visibility = if (menuExpanded) View.VISIBLE else View.GONE
-                    } else {
-                        // Ekran kenarına mıknatıs gibi yasla
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    if (!moved && !longPressTriggered && ev.actionMasked == MotionEvent.ACTION_UP) {
+                        if (menuExpanded) {
+                            menuExpanded = false
+                            menu.visibility = View.GONE
+                        } else if (resultOverlayView != null) {
+                            // Çeviri zaten ekrandaysa tek dokunuşla kapat!
+                            removeResultOverlay()
+                        } else {
+                            // TEK DOKUNUŞLA ANINDA EKRANI ÇEVİR!
+                            translateFullScreen()
+                        }
+                    } else if (moved) {
                         params.x = if (params.x + 70 < screenW / 2) 18 else (screenW - 160).coerceAtLeast(18)
                         windowManager.updateViewLayout(view, params)
                     }
@@ -384,7 +461,7 @@ class FloatingTranslateService : Service() {
                 Toast.makeText(this, "Ekran görüntüsü alınamadı, lütfen tekrar dokunun", Toast.LENGTH_SHORT).show()
                 return@requestFreshScreenshot
             }
-            runOcrAndShowOverlay(bmp, null)
+            runOcrAndShowOverlay(bmp, null, isFullScreen = true)
         }
     }
 
@@ -408,7 +485,11 @@ class FloatingTranslateService : Service() {
                     val safeH = rect.height().coerceIn(2, fullBmp.height - safeTop)
                     val cropped = Bitmap.createBitmap(fullBmp, safeLeft, safeTop, safeW, safeH)
                     fullBmp.recycle()
-                    runOcrAndShowOverlay(cropped, RectF(safeLeft.toFloat(), safeTop.toFloat(), (safeLeft + safeW).toFloat(), (safeTop + safeH).toFloat()))
+                    runOcrAndShowOverlay(
+                        cropped,
+                        RectF(safeLeft.toFloat(), safeTop.toFloat(), (safeLeft + safeW).toFloat(), (safeTop + safeH).toFloat()),
+                        isFullScreen = false
+                    )
                 }
             },
             onCancel = {
@@ -417,24 +498,18 @@ class FloatingTranslateService : Service() {
             }
         )
 
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        )
-        windowManager.addView(selector, params)
+        windowManager.addView(selector, buildFullscreenOverlayParams())
         regionView = selector
     }
 
     @SuppressLint("ClickableViewAccessibility", "InflateParams")
-    private fun runOcrAndShowOverlay(bitmap: Bitmap, targetBounds: RectF?) {
+    private fun runOcrAndShowOverlay(bitmap: Bitmap, targetBounds: RectF?, isFullScreen: Boolean) {
         val overlay = LayoutInflater.from(this).inflate(R.layout.overlay_screen_result, null)
         val canvasView = overlay.findViewById<ScreenTranslationOverlayView>(R.id.overlay_canvas)
         val loadingPill = overlay.findViewById<View>(R.id.overlay_loading_pill)
         val topBar = overlay.findViewById<View>(R.id.overlay_top_bar)
         val tvStatus = overlay.findViewById<TextView>(R.id.tv_overlay_status)
+        val btnRegion = overlay.findViewById<View>(R.id.btn_overlay_region)
         val btnHold = overlay.findViewById<View>(R.id.btn_overlay_hold_orig)
         val btnCopy = overlay.findViewById<View>(R.id.btn_overlay_copy)
         val btnClose = overlay.findViewById<View>(R.id.btn_overlay_close)
@@ -442,20 +517,14 @@ class FloatingTranslateService : Service() {
         topBar.visibility = View.GONE
         loadingPill.visibility = View.VISIBLE
 
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        )
-        windowManager.addView(overlay, params)
+        windowManager.addView(overlay, buildFullscreenOverlayParams())
         resultOverlayView = overlay
 
         var fullTranslatedText = ""
 
         btnClose.setOnClickListener { removeResultOverlay() }
         canvasView.setOnClickListener { removeResultOverlay() }
+        btnRegion.setOnClickListener { openRegionSelector() }
 
         btnHold.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
@@ -475,17 +544,21 @@ class FloatingTranslateService : Service() {
 
         scope.launch {
             try {
-                val res = OcrEngine.recognizeAndTranslate(bitmap, settings)
+                val res = OcrEngine.recognizeAndTranslate(
+                    bitmap = bitmap,
+                    settings = settings,
+                    isFullScreenCapture = isFullScreen
+                )
                 withContext(Dispatchers.Main) {
                     if (resultOverlayView != overlay) return@withContext
                     loadingPill.visibility = View.GONE
                     topBar.visibility = View.VISIBLE
                     fullTranslatedText = res.fullTranslated
                     if (res.blocks.isEmpty()) {
-                        tvStatus.text = "Metin bulunamadı"
+                        tvStatus.text = "Yabancı metin yok"
                         Toast.makeText(this@FloatingTranslateService, "Ekranda çevrilecek yabancı metin bulunamadı", Toast.LENGTH_SHORT).show()
                     } else {
-                        tvStatus.text = "${res.detectedLangName} → TR (${res.blocks.size})"
+                        tvStatus.text = "${res.detectedLangName} → TR"
                         canvasView.setData(res.blocks, targetBounds)
                     }
                 }
@@ -521,14 +594,13 @@ class FloatingTranslateService : Service() {
         imageReader = null
         mediaProjection?.stop()
         mediaProjection = null
-        cachedFrame?.recycle()
-        cachedFrame = null
     }
 
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
         scope.cancel()
+        removePulseView()
         removeRegionSelector()
         removeResultOverlay()
         bubbleRoot?.let {

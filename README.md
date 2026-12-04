@@ -7,7 +7,7 @@ Samsung Galaxy S25 FE (Android 14 / 15 / 16) ve tüm modern Android telefonlar i
 ## İndirme ve 30 Saniyede Kurulum (Samsung S25 FE)
 
 1. Telefonunuzdan doğrudan şu dosyayı indirin:
-   - **[CeviriPro-Android-v1.0.0.apk](releases/CeviriPro-Android-v1.0.0.apk)** *(GitHub'da dosyaya tıklayıp sağ üstten **Download / İndir** düğmesine basın)*
+   - **[CeviriPro-Android-v1.1.0.apk](releases/CeviriPro-Android-v1.1.0.apk)** *(GitHub'da dosyaya tıklayıp sağ üstten **Download / İndir** düğmesine basın)*
 2. İndirilen `.apk` dosyasına dokunun.
 3. Samsung **"Bilinmeyen kaynaklardan uygulama yükleme"** uyarısı verirse tarayıcınız (Brave) için izin verin ve **Yükle**'ye dokunun. *(Uygulama açık kaynaklıdır, tüm kodu bu depoda incelenebilir.)*
 
